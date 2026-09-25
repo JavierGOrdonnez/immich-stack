@@ -1,5 +1,10 @@
 package utils
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 /**************************************************************************************************
 ** TDelta represents a time delta configuration for comparing time-based values.
 ** It allows for a buffer when comparing timestamps.
@@ -75,8 +80,29 @@ type TAsset struct {
 	Type             string  `json:"type"`             // Asset type
 	UpdatedAt        string  `json:"updatedAt"`        // Last update time
 	Checksum         string  `json:"checksum"`         // File checksum
-	Duration         string  `json:"duration"`         // Duration (for videos)
+	Duration         TAssetDuration `json:"duration"`  // Duration (for videos)
 	Stack            *TStack `json:"stack,omitempty"`  // Associated stack if any
+}
+
+/**************************************************************************************************
+** TAssetDuration holds an Immich video duration. v2 returned it as a string; v3 (migration
+** ChangeDurationToInteger) returns it as an integer number of milliseconds. Both decode into a
+** plain string so the "duration" extractor keeps working unchanged across versions.
+**************************************************************************************************/
+type TAssetDuration string
+
+func (d *TAssetDuration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*d = TAssetDuration(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err == nil {
+		*d = TAssetDuration(n.String())
+		return nil
+	}
+	return fmt.Errorf("cannot unmarshal duration from %s", string(b))
 }
 
 /**************************************************************************************************
