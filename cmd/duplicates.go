@@ -6,10 +6,7 @@
 package main
 
 import (
-	"strings"
-
 	"github.com/majorfi/immich-stack/pkg/immich"
-	"github.com/majorfi/immich-stack/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -33,12 +30,7 @@ func runDuplicates(cmd *cobra.Command, args []string) {
 	/**********************************************************************************************
 	** Support multiple API keys (comma-separated).
 	**********************************************************************************************/
-	apiKeys := utils.RemoveEmptyStrings(func(keys []string) []string {
-		for i, key := range keys {
-			keys[i] = strings.TrimSpace(key)
-		}
-		return keys
-	}(strings.Split(apiKey, ",")))
+	apiKeys := splitCommaList(apiKey)
 	if len(apiKeys) == 0 {
 		logger.Fatalf("No API key(s) provided.")
 	}
@@ -47,14 +39,14 @@ func runDuplicates(cmd *cobra.Command, args []string) {
 		if i > 0 {
 			logger.Infof("\n")
 		}
-		client := immich.NewClient(apiURL, key, false, false, true, withArchived, withDeleted, false, nil, "", "", logger)
+		client := immich.NewClient(apiURL, key, false, false, true, withArchived, withDeleted, false, includeVideos, stackConcurrency, nil, "", "", logger)
 		if client == nil {
-			logger.Errorf("Invalid client for API key: %s", key)
+			logger.Errorf("Invalid client for API key: %s", maskAPIKey(key))
 			continue
 		}
 		user, err := client.GetCurrentUser()
 		if err != nil {
-			logger.Errorf("Failed to fetch user for API key: %s: %v", key, err)
+			logger.Errorf("Failed to fetch user for API key: %s: %v", maskAPIKey(key), err)
 			continue
 		}
 		logger.Infof("=====================================================================================")
@@ -74,6 +66,7 @@ func runDuplicates(cmd *cobra.Command, args []string) {
 			logger.Errorf("Error fetching assets: %v", err)
 			continue
 		}
+		assets = filterOutPartnerAssets(assets, user.ID, logger)
 
 		/**********************************************************************************************
 		** List duplicates using the existing function.

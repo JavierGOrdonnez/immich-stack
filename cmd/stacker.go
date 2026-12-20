@@ -6,7 +6,7 @@
 package main
 
 import (
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/majorfi/immich-stack/pkg/immich"
@@ -128,16 +128,23 @@ func needsStackUpdate(originalStack, expectedStack []string) bool {
 ** Identifies any child assets that are already part of existing stacks. This is used to
 ** prevent conflicts when creating new stacks and to handle stack replacement scenarios.
 **
+** Immich indexes every member asset of a stack to that same stack, so several children can carry
+** the same stack ID. The IDs are deduplicated here: one DELETE per distinct stack, since every
+** repeat would be answered with 400 "Not found or no stack.delete access" (issue #80).
+**
 ** @param stack - Array of assets to check
-** @return []string - Array of stack IDs where conflicts were found
+** @return []string - Array of distinct stack IDs where conflicts were found
 ** @return bool - True if any conflicts were found
 **************************************************************************************************/
 func getChildrenWithStack(stack []utils.TAsset) ([]string, bool) {
 	childrenWithStack := make([]string, 0)
+	seenStackIDs := make(map[string]bool)
 	for _, asset := range stack[1:] {
-		if asset.Stack != nil {
-			childrenWithStack = append(childrenWithStack, asset.Stack.ID)
+		if asset.Stack == nil || seenStackIDs[asset.Stack.ID] {
+			continue
 		}
+		seenStackIDs[asset.Stack.ID] = true
+		childrenWithStack = append(childrenWithStack, asset.Stack.ID)
 	}
 	return childrenWithStack, len(childrenWithStack) > 0
 }
@@ -154,14 +161,20 @@ func runStacker(cmd *cobra.Command, args []string) {
 	logger := loadEnv()
 
 	/**********************************************************************************************
+	** The chained fix-trash run never goes through runFixTrash, so its inert-setting
+	** diagnostics must also live here.
+	**********************************************************************************************/
+	if fixTrashAfterStacking && !trashOrphanedRAWs && rawOrphanExtensions != "" {
+		logger.Warnf("--raw-orphan-extensions (RAW_ORPHAN_EXTENSIONS) has no effect without --trash-orphaned-raws")
+	}
+	if fixTrashAfterStacking && (len(filterAlbumIDs) > 0 || filterTakenAfter != "" || filterTakenBefore != "") {
+		logger.Warnf("Filter flags (--filter-album-ids, --filter-taken-after, --filter-taken-before) apply to stacking only; the chained fix-trash run processes the whole library")
+	}
+
+	/**********************************************************************************************
 	** Support multiple API keys (comma-separated).
 	**********************************************************************************************/
-	apiKeys := utils.RemoveEmptyStrings(func(keys []string) []string {
-		for i, key := range keys {
-			keys[i] = strings.TrimSpace(key)
-		}
-		return keys
-	}(strings.Split(apiKey, ",")))
+	apiKeys := splitCommaList(apiKey)
 	if len(apiKeys) == 0 {
 		logger.Fatalf("No API key(s) provided.")
 	}
@@ -174,21 +187,25 @@ func runStacker(cmd *cobra.Command, args []string) {
 			if i > 0 {
 				logger.Infof("\n")
 			}
-			client := immich.NewClient(apiURL, key, resetStacks, replaceStacks, dryRun, withArchived, withDeleted, removeSingleAssetStacks, filterAlbumIDs, filterTakenAfter, filterTakenBefore, logger)
+			client := immich.NewClient(apiURL, key, resetStacks, replaceStacks, dryRun, withArchived, withDeleted, removeSingleAssetStacks, includeVideos, stackConcurrency, filterAlbumIDs, filterTakenAfter, filterTakenBefore, logger)
 			if client == nil {
-				logger.Errorf("Invalid client for API key: %s", key)
+				logger.Errorf("Invalid client for API key: %s", maskAPIKey(key))
 				continue
 			}
 			user, err := client.GetCurrentUser()
 			if err != nil {
-				logger.Errorf("Failed to fetch user for API key: %s: %v", key, err)
+				logger.Errorf("Failed to fetch user for API key: %s: %v", maskAPIKey(key), err)
 				continue
 			}
 			logger.Infof("=====================================================================================")
 			logger.Infof("Running for user: %s (%s)", user.Name, user.Email)
 			logger.Infof("=====================================================================================")
 			logger.Info("Running in once mode")
-			runStackerOnce(client, logger)
+			runStackerOnce(client, logger, user.ID)
+			if fixTrashAfterStacking {
+				logger.Infof("\n")
+				fixTrashForAPIKey(key, logger)
+			}
 		}
 	}
 }
@@ -199,8 +216,11 @@ func runStacker(cmd *cobra.Command, args []string) {
 **
 ** @param client - Immich client instance
 ** @param logger - Logger instance for outputting status and errors
+** @param ownerID - Current user's UUID; non-owned assets (e.g., partner-shared with timeline
+**                  visibility) are filtered out before stacking since the API rejects writes
+**                  on them.
 **************************************************************************************************/
-func runStackerOnce(client *immich.Client, logger *logrus.Logger) {
+func runStackerOnce(client *immich.Client, logger *logrus.Logger, ownerID string) {
 	/**********************************************************************************************
 	** Fetch all the assets from Immich.
 	**********************************************************************************************/
@@ -212,6 +232,7 @@ func runStackerOnce(client *immich.Client, logger *logrus.Logger) {
 	if err != nil {
 		logger.Fatalf("Error fetching assets: %v", err)
 	}
+	assets = filterOutPartnerAssets(assets, ownerID, logger)
 
 	/**********************************************************************************************
 	** Group the assets into stacks.
@@ -221,111 +242,139 @@ func runStackerOnce(client *immich.Client, logger *logrus.Logger) {
 		logger.Fatalf("Error stacking assets: %v", err)
 	}
 
+	/**********************************************************************************************
+	** Process each candidate stack. When stackConcurrency > 1, multiple stacks are written in
+	** parallel using a bounded semaphore — the sequence WITHIN each stack (delete children →
+	** modify) stays ordered, only different stacks run concurrently. Default concurrency = 1
+	** preserves the historical sequential behavior. See issue #53.
+	**********************************************************************************************/
+	concurrency := max(stackConcurrency, 1)
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
 	for i, stack := range stacks {
-		_, _, newStackIDs := getParentAndChildrenIDs(stack)
-		_, _, originalStackIDs := getOriginalStackIDs(stack)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, stack []utils.TAsset) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			processStack(client, logger, i, len(stacks), stack)
+		}(i, stack)
+	}
+	wg.Wait()
+}
 
-		/******************************************************************************************
-		** Adding debug logs
-		******************************************************************************************/
-		{
-			logger.Debugf("--------------------------------")
-			logger.Debugf("%d/%d Key: %s", i+1, len(stacks), stack[0].OriginalFileName)
-			logger.WithFields(logrus.Fields{
-				"Name": stack[0].OriginalFileName,
-				"ID":   stack[0].ID,
-				"Time": stack[0].LocalDateTime,
-			}).Debugf("\tParent")
-			for _, child := range stack[1:] {
-				logger.WithFields(logrus.Fields{
-					"Name": child.OriginalFileName,
-					"ID":   child.ID,
-					"Time": child.LocalDateTime,
-				}).Debugf("\tChild")
+/**************************************************************************************************
+** processStack runs the per-stack pipeline: compare against existing state, optionally delete
+** child stacks (for replace mode), throttle if requested, and call ModifyStack. Designed to be
+** safe to invoke from many goroutines in parallel — operates on its own stack slice and uses
+** the client/logger which are themselves goroutine-safe.
+**************************************************************************************************/
+func processStack(client *immich.Client, logger *logrus.Logger, i int, total int, stack []utils.TAsset) {
+	_, _, newStackIDs := getParentAndChildrenIDs(stack)
+	_, _, originalStackIDs := getOriginalStackIDs(stack)
+
+	/**********************************************************************************************
+	** Doing standard stacker checks. These early-returns only emit debug-level skip reasons, so
+	** they never produce interleaved info output.
+	**********************************************************************************************/
+	if !isValidStack(newStackIDs) {
+		logger.Debugf("\t⚠️ Invalid stack: %s", stack[0].OriginalFileName)
+		return
+	}
+	if !needsStackUpdate(originalStackIDs, newStackIDs) {
+		logger.Debugf("\tℹ️ No update needed for stack: %s", stack[0].OriginalFileName)
+		return
+	}
+	childrenWithStack, hasChildrenWithStack := getChildrenWithStack(stack)
+	if hasChildrenWithStack && !replaceStacks {
+		logger.Debugf("\tℹ️ No replaceStacks, skipping stack: %s", stack[0].OriginalFileName)
+		return
+	}
+
+	/**********************************************************************************************
+	** Delete children stacks if replaceStacks is true. The deletes run here (concurrently with
+	** other stacks) but their result lines are collected so they can be printed inside the
+	** contiguous block below rather than interleaving with other in-flight stacks.
+	**********************************************************************************************/
+	var deleteMsgs []string
+	if replaceStacks {
+		for _, childID := range childrenWithStack {
+			msg, err := client.DeleteStackCollect(childID, utils.REASON_REPLACE_CHILD_STACK_WITH_NEW_ONE)
+			if err != nil || msg == "" {
+				continue
 			}
-		}
-
-		/******************************************************************************************
-		** Doing standard stacker checks.
-		******************************************************************************************/
-		if !isValidStack(newStackIDs) {
-			logger.Debugf("\t⚠️ Invalid stack: %s", stack[0].OriginalFileName)
-			continue
-		}
-		if !needsStackUpdate(originalStackIDs, newStackIDs) {
-			logger.Debugf("\tℹ️ No update needed for stack: %s", stack[0].OriginalFileName)
-			continue
-		}
-		childrenWithStack, hasChildrenWithStack := getChildrenWithStack(stack)
-		if hasChildrenWithStack && !replaceStacks {
-			logger.Debugf("\tℹ️ No replaceStacks, skipping stack: %s", stack[0].OriginalFileName)
-			continue
-		}
-
-		/******************************************************************************************
-		** Adding info logs, but only if we are not in debug mode.
-		******************************************************************************************/
-		{
-			if !logger.IsLevelEnabled(logrus.DebugLevel) {
-				logger.Infof("--------------------------------")
-				logger.Infof("%d/%d Key: %s", i+1, len(stacks), stack[0].OriginalFileName)
-			}
-			if !logger.IsLevelEnabled(logrus.DebugLevel) {
-				logger.WithFields(logrus.Fields{
-					"Name": stack[0].OriginalFileName,
-					"ID":   stack[0].ID,
-					"Time": stack[0].LocalDateTime,
-				}).Infof("\tParent")
-				for _, child := range stack[1:] {
-					logger.WithFields(logrus.Fields{
-						"Name": child.OriginalFileName,
-						"ID":   child.ID,
-						"Time": child.LocalDateTime,
-					}).Infof("\tChild")
-				}
-			}
-		}
-
-		/******************************************************************************************
-		** Add comparison debug logging.
-		******************************************************************************************/
-		if logger.IsLevelEnabled(logrus.DebugLevel) {
-			logger.Debugf("\tStack comparison:")
-			logger.Debugf("\t  Original: %v", originalStackIDs)
-			logger.Debugf("\t  Expected: %v", newStackIDs)
-			logger.Debugf("\t  REPLACE_STACKS: %v", replaceStacks)
-		}
-
-		/******************************************************************************************
-		** Delete children stacks if replaceStacks is true.
-		******************************************************************************************/
-		if replaceStacks {
-			for _, childID := range childrenWithStack {
-				client.DeleteStack(childID, utils.REASON_REPLACE_CHILD_STACK_WITH_NEW_ONE)
-			}
-		}
-
-		/******************************************************************************************
-		** Determine action type for logging.
-		******************************************************************************************/
-		var actionMsg string
-		if len(originalStackIDs) == 0 {
-			actionMsg = "\t🆕 Creating new stack"
-		} else if replaceStacks && len(childrenWithStack) > 0 {
-			actionMsg = "\t🔄 Replacing existing stack (deleted child stacks)"
-		} else {
-			actionMsg = "\t✏️  Updating stack configuration"
-		}
-		logger.Info(actionMsg)
-
-		/******************************************************************************************
-		** Modify the stack after a little delay to avoid self-rekt.
-		******************************************************************************************/
-		time.Sleep(100 * time.Millisecond)
-		if err := client.ModifyStack(newStackIDs); err != nil {
-			logger.Errorf("Error modifying stack: %v", err)
+			deleteMsgs = append(deleteMsgs, msg)
 		}
 	}
+
+	/**********************************************************************************************
+	** Determine action type for logging. The replace wording is driven by deleteMsgs, not by
+	** childrenWithStack: a child stack that was already gone, or whose delete failed, produces no
+	** message, and the report must not claim a deletion that never happened.
+	**********************************************************************************************/
+	var actionMsg string
+	if len(originalStackIDs) == 0 {
+		actionMsg = "\t🆕 Creating new stack"
+	} else if len(deleteMsgs) > 0 {
+		actionMsg = "\t🔄 Replacing existing stack (deleted child stacks)"
+	} else {
+		actionMsg = "\t✏️  Updating stack configuration"
+	}
+
+	emitStackReport(logger, i, total, stack, originalStackIDs, newStackIDs, deleteMsgs, actionMsg)
+
+	/**********************************************************************************************
+	** Optional throttle between stack writes. Default is no delay — empirically Immich has no
+	** rate limit on POST /stacks and handles bursts fine. Users with very large libraries on
+	** slow hosting can opt in to a 50ms gap via PREVENT_SELF_REKT=true if they observe upstream
+	** errors. See issue #53.
+	**********************************************************************************************/
+	if preventSelfRekt {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := client.ModifyStack(newStackIDs); err != nil {
+		logger.Errorf("Error modifying stack: %v", err)
+	}
+}
+
+/**************************************************************************************************
+** stackLogMu serializes the multi-line per-stack report so that, when STACK_CONCURRENCY > 1,
+** the lines of one stack stay contiguous instead of interleaving with other in-flight stacks.
+** Only the (fast) logging is serialized — the API work in processStack still runs concurrently.
+**************************************************************************************************/
+var stackLogMu sync.Mutex
+
+/**************************************************************************************************
+** emitStackReport prints one stack's full report as a contiguous block. Each line is a separate
+** logrus entry (preserving structured fields and text/json formatting); the mutex is what keeps
+** the block together under concurrency. The block is emitted at info level so it shows in normal
+** runs; the extra comparison line is debug-only.
+**************************************************************************************************/
+func emitStackReport(logger *logrus.Logger, i int, total int, stack []utils.TAsset, originalStackIDs []string, newStackIDs []string, deleteMsgs []string, actionMsg string) {
+	stackLogMu.Lock()
+	defer stackLogMu.Unlock()
+
+	logger.Info("--------------------------------")
+	logger.Infof("%d/%d Key: %s", i+1, total, stack[0].OriginalFileName)
+	logger.WithFields(logrus.Fields{
+		"Name": stack[0].OriginalFileName,
+		"ID":   stack[0].ID,
+		"Time": stack[0].LocalDateTime,
+	}).Info("\tParent")
+	for _, child := range stack[1:] {
+		logger.WithFields(logrus.Fields{
+			"Name": child.OriginalFileName,
+			"ID":   child.ID,
+			"Time": child.LocalDateTime,
+		}).Info("\tChild")
+	}
+	if logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("\tStack comparison: Original=%v Expected=%v REPLACE_STACKS=%v", originalStackIDs, newStackIDs, replaceStacks)
+	}
+	for _, msg := range deleteMsgs {
+		logger.Info(msg)
+	}
+	logger.Info(actionMsg)
 }
 
 /**************************************************************************************************
@@ -342,20 +391,24 @@ func runCronLoopForAllUsers(apiKeys []string, apiURL string, logger *logrus.Logg
 			if i > 0 {
 				logger.Infof("\n")
 			}
-			client := immich.NewClient(apiURL, key, resetStacks, replaceStacks, dryRun, withArchived, withDeleted, removeSingleAssetStacks, filterAlbumIDs, filterTakenAfter, filterTakenBefore, logger)
+			client := immich.NewClient(apiURL, key, resetStacks, replaceStacks, dryRun, withArchived, withDeleted, removeSingleAssetStacks, includeVideos, stackConcurrency, filterAlbumIDs, filterTakenAfter, filterTakenBefore, logger)
 			if client == nil {
-				logger.Errorf("Invalid client for API key: %s", key)
+				logger.Errorf("Invalid client for API key: %s", maskAPIKey(key))
 				continue
 			}
 			user, err := client.GetCurrentUser()
 			if err != nil {
-				logger.Errorf("Failed to fetch user for API key: %s: %v", key, err)
+				logger.Errorf("Failed to fetch user for API key: %s: %v", maskAPIKey(key), err)
 				continue
 			}
 			logger.Infof("=====================================================================================")
 			logger.Infof("Running for user: %s (%s)", user.Name, user.Email)
 			logger.Infof("=====================================================================================")
-			runStackerOnce(client, logger)
+			runStackerOnce(client, logger, user.ID)
+			if fixTrashAfterStacking {
+				logger.Infof("\n")
+				fixTrashForAPIKey(key, logger)
+			}
 		}
 		logger.Infof("Sleeping for %d seconds until next run", cronInterval)
 		time.Sleep(time.Duration(cronInterval) * time.Second)

@@ -35,6 +35,17 @@ var withDeleted bool
 var logLevel string
 var logFormat string
 var removeSingleAssetStacks bool
+var trashOrphanedRAWs bool
+var trashOrphanedRAWsFlagSet bool
+var rawOrphanExtensions string
+var fixTrashAfterStacking bool
+var fixTrashAfterStackingFlagSet bool
+var includeVideos bool
+var includeVideosFlagSet bool
+var preventSelfRekt bool
+var preventSelfRektFlagSet bool
+var stackConcurrency int
+var stackConcurrencyFlagSet bool
 var filterAlbumIDs []string
 var filterTakenAfter string
 var filterTakenBefore string
@@ -153,6 +164,11 @@ func logStartupSummary(logger *logrus.Logger) {
 			"withArchived":            withArchived,
 			"withDeleted":             withDeleted,
 			"removeSingleAssetStacks": removeSingleAssetStacks,
+			"trashOrphanedRAWs":       trashOrphanedRAWs,
+			"fixTrashAfterStacking":   fixTrashAfterStacking,
+			"includeVideos":           includeVideos,
+			"preventSelfRekt":         preventSelfRekt,
+			"stackConcurrency":        stackConcurrency,
 			"criteria":                criteria,
 			"parentFilenamePromote":   parentFilenamePromote,
 			"parentExtPromote":        parentExtPromote,
@@ -160,13 +176,16 @@ func logStartupSummary(logger *logrus.Logger) {
 		if len(filterAlbumIDs) > 0 {
 			fields["filterAlbumIDs"] = filterAlbumIDs
 		}
+		if rawOrphanExtensions != "" {
+			fields["rawOrphanExtensions"] = rawOrphanExtensions
+		}
 		if filterTakenAfter != "" {
 			fields["filterTakenAfter"] = filterTakenAfter
 		}
 		if filterTakenBefore != "" {
 			fields["filterTakenBefore"] = filterTakenBefore
 		}
-		logger.WithFields(fields).Info("Configuration loaded")
+		logger.WithFields(fields).Warn("Configuration loaded")
 	} else {
 		// Build human-readable summary
 		var summary []string
@@ -197,6 +216,24 @@ func logStartupSummary(logger *logrus.Logger) {
 		if removeSingleAssetStacks {
 			summary = append(summary, "remove-single=true")
 		}
+		if trashOrphanedRAWs {
+			summary = append(summary, "trash-orphaned-raws=true")
+		}
+		if rawOrphanExtensions != "" {
+			summary = append(summary, fmt.Sprintf("raw-orphan-extensions=%s", rawOrphanExtensions))
+		}
+		if fixTrashAfterStacking {
+			summary = append(summary, "fix-trash-after-stacking=true")
+		}
+		if includeVideos {
+			summary = append(summary, "include-videos=true")
+		}
+		if preventSelfRekt {
+			summary = append(summary, "prevent-self-rekt=true")
+		}
+		if stackConcurrency > 1 {
+			summary = append(summary, fmt.Sprintf("stack-concurrency=%d", stackConcurrency))
+		}
 		if criteria != "" {
 			summary = append(summary, fmt.Sprintf("criteria=%s", criteria))
 		}
@@ -210,7 +247,7 @@ func logStartupSummary(logger *logrus.Logger) {
 			summary = append(summary, fmt.Sprintf("filter-before=%s", filterTakenBefore))
 		}
 
-		logger.Infof("Starting with config: %s", strings.Join(summary, ", "))
+		logger.Warnf("Starting with config: %s", strings.Join(summary, ", "))
 	}
 }
 
@@ -229,6 +266,22 @@ func LoadEnvForTesting() LoadEnvConfig {
 	}
 	if apiKey == "" {
 		apiKey = os.Getenv("API_KEY")
+	}
+	/**********************************************************************************************
+	** Docker secrets support (issue #73): API_KEY_FILE points to a file whose content is the
+	** API key(s), e.g. /run/secrets/immich_api_key. Mutually exclusive with API_KEY so there
+	** is never an ambiguity about which key is in use. Secret files commonly end with a
+	** newline, hence the TrimSpace.
+	**********************************************************************************************/
+	if apiKeyFile := os.Getenv("API_KEY_FILE"); apiKeyFile != "" {
+		if apiKey != "" {
+			return LoadEnvConfig{Logger: logger, Error: fmt.Errorf("API_KEY (or --api-key) and API_KEY_FILE are mutually exclusive; set only one")}
+		}
+		content, err := os.ReadFile(apiKeyFile)
+		if err != nil {
+			return LoadEnvConfig{Logger: logger, Error: fmt.Errorf("failed to read API_KEY_FILE %s: %w", apiKeyFile, err)}
+		}
+		apiKey = strings.TrimSpace(string(content))
 	}
 	if apiKey == "" {
 		return LoadEnvConfig{Logger: logger, Error: fmt.Errorf("API_KEY is not set")}
@@ -289,6 +342,39 @@ func LoadEnvForTesting() LoadEnvConfig {
 	if !removeSingleAssetStacks {
 		removeSingleAssetStacks = os.Getenv("REMOVE_SINGLE_ASSET_STACKS") == "true"
 	}
+	if !trashOrphanedRAWsFlagSet {
+		if envVal := os.Getenv("TRASH_ORPHANED_RAWS"); envVal != "" {
+			trashOrphanedRAWs = envVal == "true"
+		}
+	}
+	if rawOrphanExtensions == "" {
+		rawOrphanExtensions = os.Getenv("RAW_ORPHAN_EXTENSIONS")
+	}
+	if !fixTrashAfterStackingFlagSet {
+		if envVal := os.Getenv("FIX_TRASH_AFTER_STACKING"); envVal != "" {
+			fixTrashAfterStacking = envVal == "true"
+		}
+	}
+	if !includeVideosFlagSet {
+		if envInclude := os.Getenv("INCLUDE_VIDEOS"); envInclude != "" {
+			includeVideos = envInclude == "true"
+		}
+	}
+	if !preventSelfRektFlagSet {
+		if envPrevent := os.Getenv("PREVENT_SELF_REKT"); envPrevent != "" {
+			preventSelfRekt = envPrevent == "true"
+		}
+	}
+	if !stackConcurrencyFlagSet {
+		if envVal := os.Getenv("STACK_CONCURRENCY"); envVal != "" {
+			if n, err := strconv.Atoi(envVal); err == nil {
+				stackConcurrency = n
+			}
+		}
+	}
+	if stackConcurrency < 1 {
+		stackConcurrency = 1
+	}
 	if parentFilenamePromote == "" || parentFilenamePromote == utils.DefaultParentFilenamePromoteString {
 		if envVal := os.Getenv("PARENT_FILENAME_PROMOTE"); envVal != "" {
 			parentFilenamePromote = envVal
@@ -301,11 +387,7 @@ func LoadEnvForTesting() LoadEnvConfig {
 	}
 	if len(filterAlbumIDs) == 0 {
 		if envVal := os.Getenv("FILTER_ALBUM_IDS"); envVal != "" {
-			parts := strings.Split(envVal, ",")
-			for i := range parts {
-				parts[i] = strings.TrimSpace(parts[i])
-			}
-			filterAlbumIDs = utils.RemoveEmptyStrings(parts)
+			filterAlbumIDs = splitCommaList(envVal)
 		}
 	}
 	if filterTakenAfter == "" {
