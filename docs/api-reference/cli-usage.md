@@ -65,6 +65,7 @@ immich-stack [command] [flags]
 | `--filter-album-ids`           | `FILTER_ALBUM_IDS`           | Filter by album IDs or names (comma-separated, OR logic)                                                                     |
 | `--filter-taken-after`         | `FILTER_TAKEN_AFTER`         | Only process assets taken after this date (ISO 8601)                                                                         |
 | `--filter-taken-before`        | `FILTER_TAKEN_BEFORE`        | Only process assets taken before this date (ISO 8601)                                                                        |
+| `--exclude-midnight`           | `EXCLUDE_MIDNIGHT`           | Skip assets whose localDateTime is exactly 00:00:00 (date-only timestamps, e.g. WhatsApp files)                              |
 
 ### Command-Specific Notes
 

@@ -147,6 +147,17 @@ FILTER_TAKEN_BEFORE=2024-12-31T23:59:59Z
 
 Dates must use ISO 8601 format (e.g., `2024-01-15T10:30:00Z`).
 
+### Exclude Midnight Assets
+
+```sh
+EXCLUDE_MIDNIGHT=true
+```
+
+Assets whose `localDateTime` is exactly `00:00:00` have a date but no real capture time (typical
+for WhatsApp downloads). They would otherwise look captured at the same instant and get stacked
+together. With this option they are skipped before grouping; they are never stacked, and existing
+stacks are left as they are. See [Environment Variables](../api-reference/environment-variables.md#midnight-exclusion).
+
 ## Logging
 
 Configure logging output and verbosity:
@@ -205,6 +216,7 @@ WITH_DELETED=false
 FILTER_ALBUM_IDS=
 FILTER_TAKEN_AFTER=
 FILTER_TAKEN_BEFORE=
+EXCLUDE_MIDNIGHT=false
 
 # Logging
 LOG_LEVEL=info

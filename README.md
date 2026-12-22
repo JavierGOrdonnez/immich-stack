@@ -70,6 +70,7 @@ Identifies trashed assets and moves their related stack members to trash for con
 - Runs against multiple users in one go (comma-separated API keys).
 - Lets you pick the stack parent by extension, filename pattern, regex, or size.
 - Dry-run mode, stack replacement, and a confirmation-gated reset.
+- Optionally skips assets whose date carries no time (exactly 00:00:00, e.g. WhatsApp files) via `EXCLUDE_MIDNIGHT`.
 - Colorized, structured logs at configurable verbosity.
 
 ## License

@@ -49,6 +49,7 @@ var stackConcurrencyFlagSet bool
 var filterAlbumIDs []string
 var filterTakenAfter string
 var filterTakenBefore string
+var excludeMidnight bool
 
 /**************************************************************************************************
 ** Configures the logger based on command-line flags and environment variables. Sets up the
@@ -172,6 +173,7 @@ func logStartupSummary(logger *logrus.Logger) {
 			"criteria":                criteria,
 			"parentFilenamePromote":   parentFilenamePromote,
 			"parentExtPromote":        parentExtPromote,
+			"excludeMidnight":         excludeMidnight,
 		}
 		if len(filterAlbumIDs) > 0 {
 			fields["filterAlbumIDs"] = filterAlbumIDs
@@ -245,6 +247,9 @@ func logStartupSummary(logger *logrus.Logger) {
 		}
 		if filterTakenBefore != "" {
 			summary = append(summary, fmt.Sprintf("filter-before=%s", filterTakenBefore))
+		}
+		if excludeMidnight {
+			summary = append(summary, "exclude-midnight=true")
 		}
 
 		logger.Warnf("Starting with config: %s", strings.Join(summary, ", "))
@@ -395,6 +400,9 @@ func LoadEnvForTesting() LoadEnvConfig {
 	}
 	if filterTakenBefore == "" {
 		filterTakenBefore = strings.TrimSpace(os.Getenv("FILTER_TAKEN_BEFORE"))
+	}
+	if !excludeMidnight {
+		excludeMidnight = os.Getenv("EXCLUDE_MIDNIGHT") == "true"
 	}
 
 	// Log startup configuration summary

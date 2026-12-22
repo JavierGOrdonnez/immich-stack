@@ -41,6 +41,7 @@ func bindFlags(rootCmd *cobra.Command) {
 	rootCmd.PersistentFlags().StringSliceVar(&filterAlbumIDs, "filter-album-ids", nil, "Filter by album IDs or names, comma-separated (or set FILTER_ALBUM_IDS env var)")
 	rootCmd.PersistentFlags().StringVar(&filterTakenAfter, "filter-taken-after", "", "Filter assets taken after date, ISO 8601 (or set FILTER_TAKEN_AFTER env var)")
 	rootCmd.PersistentFlags().StringVar(&filterTakenBefore, "filter-taken-before", "", "Filter assets taken before date, ISO 8601 (or set FILTER_TAKEN_BEFORE env var)")
+	rootCmd.PersistentFlags().BoolVar(&excludeMidnight, "exclude-midnight", false, "Exclude assets whose localDateTime is exactly 00:00:00, e.g. date-only WhatsApp files (or set EXCLUDE_MIDNIGHT=true)")
 }
 
 /**************************************************************************************************

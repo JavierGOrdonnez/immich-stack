@@ -111,6 +111,7 @@ When `PARENT_FILENAME_PROMOTE` contains a numeric sequence pattern (e.g., `0000,
 | `FILTER_ALBUM_IDS`    | Filter by album IDs or names (comma-separated)        | -       | `album-uuid-1,My Photos` |
 | `FILTER_TAKEN_AFTER`  | Only process assets taken after this date (ISO 8601)  | -       | `2024-01-01T00:00:00Z`   |
 | `FILTER_TAKEN_BEFORE` | Only process assets taken before this date (ISO 8601) | -       | `2024-12-31T23:59:59Z`   |
+| `EXCLUDE_MIDNIGHT`    | Skip assets whose localDateTime is exactly 00:00:00   | false   | `true`                   |
 
 ### Album Filtering
 
@@ -147,6 +148,28 @@ Valid date formats:
 - `2024-01-15T10:30:00Z` (UTC)
 - `2024-01-15T10:30:00+00:00` (with timezone offset)
 - `2024-01-15T10:30:00-05:00` (EST timezone)
+
+### Midnight Exclusion
+
+```sh
+EXCLUDE_MIDNIGHT=true
+```
+
+When Immich has a capture **date** but no capture **time**, it stores `localDateTime` as exactly
+`00:00:00`. This is typical for WhatsApp downloads (`IMG-20240105-WA0001.jpg`): every photo of one
+day then looks captured at the same instant, so any time-window criterion stacks whole batches of
+unrelated photos together.
+
+With `EXCLUDE_MIDNIGHT=true` (or `--exclude-midnight`), assets whose `localDateTime` is exactly
+midnight (including a `.000` fraction) are dropped **before grouping**: they stay in the library
+and in the timeline, but they are never added to a stack — not even to each other. Existing stacks
+containing them are left untouched unless you reset or replace stacks.
+
+Notes:
+
+- Timestamps with a sub-second fraction (e.g. `00:00:00.250`) come from real EXIF time data and are **not** excluded.
+- Assets with empty or unparseable timestamps are **not** excluded.
+- The filter applies to stacking (once and cron mode); the `duplicates` and `fix-trash` commands are unaffected.
 
 ## Custom Criteria
 

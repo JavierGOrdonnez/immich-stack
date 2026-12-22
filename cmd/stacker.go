@@ -235,6 +235,19 @@ func runStackerOnce(client *immich.Client, logger *logrus.Logger, ownerID string
 	assets = filterOutPartnerAssets(assets, ownerID, logger)
 
 	/**********************************************************************************************
+	** Optional pre-grouping filter: drop assets whose localDateTime is exactly 00:00:00.
+	** Date-only timestamps (typical for WhatsApp downloads) all land on midnight, so a time
+	** window would group whole batches of unrelated photos taken "at the same instant".
+	**********************************************************************************************/
+	if excludeMidnight {
+		before := len(assets)
+		assets = stacker.ExcludeMidnightAssets(assets)
+		if dropped := before - len(assets); dropped > 0 {
+			logger.Infof("⏭️  Skipped %d assets at exactly 00:00:00 (EXCLUDE_MIDNIGHT)", dropped)
+		}
+	}
+
+	/**********************************************************************************************
 	** Group the assets into stacks.
 	**********************************************************************************************/
 	stacks, err := stacker.StackBy(assets, criteria, parentFilenamePromote, parentExtPromote, logger)
